@@ -5,7 +5,9 @@ import numpy as np
 import threading
 import queue
 from dubins_model import *
-from matplotlib import pyplot as plt
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
 import multiprocessing as mp
 import copy
 

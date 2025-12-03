@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
-  <component name="ProjectRootManager" version="2" project-jdk-name="Python 3.6 (py3point6)" project-jdk-type="Python SDK" />
+  <component name="Black">
+    <option name="sdkName" value="Python 3.12.3 WSL (Ubuntu): (/home/nifei/.virtualenvs/Multi-UAV_Task_Allocation_SEADmission/bin/python)" />
+  </component>
+  <component name="ProjectRootManager" version="2" project-jdk-name="MUTA1" project-jdk-type="Python SDK" />
 </project>

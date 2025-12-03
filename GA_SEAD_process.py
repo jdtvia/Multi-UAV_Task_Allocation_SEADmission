@@ -1,7 +1,9 @@
 import random
 import time
 import numpy as np
-from matplotlib import pyplot as plt
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
 from tqdm import tqdm
 import dubins
 

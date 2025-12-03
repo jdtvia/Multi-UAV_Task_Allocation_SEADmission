@@ -1,11 +1,73 @@
 import time
+from zipfile import error
+import logging
+import os
+import sys
+
 import numpy as np
 from math import cos, sin, hypot
-from matplotlib import pyplot as plt
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle
 import multiprocessing as mp
 import dubins
 from dubins_model import angle_between, step_pid
 from GA_SEAD_process import GA_SEAD, InformationOfUAVs
+from scipy.optimize import minimize
+
+
+# 配置日志系统，支持多进程
+def setup_logger(name='SEAD_Mission', log_file=None, level=logging.DEBUG):
+    """
+    配置日志记录器，支持多进程环境
+    格式: [时间] [进程ID/线程ID] [UAV_ID] [级别] 消息内容
+    """
+    # 创建日志记录器
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    
+    # 避免重复添加handler
+    if logger.handlers:
+        return logger
+    
+    # 自定义格式，包含进程ID、线程ID等信息
+    class UAVContextFilter(logging.Filter):
+        """过滤器，添加进程ID和UAV ID到日志记录"""
+        def filter(self, record):
+            # 获取进程ID
+            record.process_id = os.getpid()
+            # UAV ID从日志记录的extra参数中获取，如果没有则显示为N/A
+            if not hasattr(record, 'uav_id'):
+                record.uav_id = 'N/A'
+            return True
+    
+    # 日志格式
+    log_format = logging.Formatter(
+        '[%(asctime)s] [PID:%(process_id)s] [UAV:%(uav_id)s] [%(levelname)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    # 控制台处理器
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_handler.setFormatter(log_format)
+    console_handler.addFilter(UAVContextFilter())
+    logger.addHandler(console_handler)
+    
+    # 文件处理器（可选）
+    if log_file:
+        file_handler = logging.FileHandler(log_file, mode='a', encoding='utf-8')
+        file_handler.setLevel(level)
+        file_handler.setFormatter(log_format)
+        file_handler.addFilter(UAVContextFilter())
+        logger.addHandler(file_handler)
+    
+    return logger
+
+
+# 创建全局日志记录器
+logger = setup_logger()
 
 
 class UAV(object):
@@ -150,7 +212,9 @@ class DynamicSEADMissionSimulator(object):
             if int(time.time() * 10 % 10) == 3 and receive_confirm:
                 while not u2u_communication[uav.id - 1].empty():
                     packets.append(u2u_communication[uav.id - 1].get(timeout=1e-5))
+
                 to_ga_message, fix_target, at, nt = repack_packets2ga_thread(packets)
+                logger.debug(f"UAV {uav.id} states: {to_ga_message.uav_states} || {to_ga_message.uav_id}", extra={'uav_id': uav.id})
                 AT.extend(at)
                 NT.extend(nt)
                 to_ga_message.tasks_completed, to_ga_message.new_targets = AT, NT
@@ -186,7 +250,7 @@ class DynamicSEADMissionSimulator(object):
             if path and time.time() - previous_time >= .1:
                 'back to the base or not'
                 if hypot(uav.depot[0] - x_n, uav.depot[1] - y_n) <= waypoint_radius and back_to_base and not return_pub:
-                    print(f'UAV {uav.id} => mission completed: {np.round(time.time() - start_time, 3)} sec')
+                    logger.info(f'UAV {uav.id} => mission completed: {np.round(time.time() - start_time, 3)} sec', extra={'uav_id': uav.id})
                     return_pub = True
                     control2ga_queue.put([44])
 
@@ -197,7 +261,7 @@ class DynamicSEADMissionSimulator(object):
                 if hypot(target[0][0] - x_n, target[0][1] - y_n) >= waypoint_radius and into:
                     if target[0][3:]:
                         terminated_tasks.append(target[0][3:])
-                        print(f"UAV {uav.id} => Target {target[0][3]} {task_type[target[0][4] - 1]} finished: {np.round(time.time() - start_time, 3)} sec")
+                        logger.info(f"UAV {uav.id} => Target {target[0][3]} {task_type[target[0][4] - 1]} finished: {np.round(time.time() - start_time, 3)} sec", extra={'uav_id': uav.id})
                         del target[0]
                         task_confirm = False
                         into = False
@@ -246,6 +310,42 @@ class DynamicSEADMissionSimulator(object):
                         desire_point = normal_point
                         proj_value = np.dot(va, desire_point - np.array([x_n, y_n]))
                         desire_point_index = i
+                
+                'collision avoidance mechanism'
+                # 设置安全距离为固定5米（根据用户要求）
+                safety_distance = 5.0
+                collision_avoidance_vector = np.array([0.0, 0.0])
+                
+                # 获取当前无人机的索引
+                current_uav_index = to_ga_message.uav_id.index(uav.id)
+                
+                # 检查与其他无人机的碰撞风险
+                for i, other_uav_state in enumerate(to_ga_message.uav_states):
+                    if i == current_uav_index:  # 跳过自己
+                        continue
+                    
+                    # 计算与其他无人机的距离
+                    other_uav_pos = np.array(other_uav_state[:2])
+                    current_uav_pos = np.array([x_n, y_n])
+                    distance = np.linalg.norm(current_uav_pos - other_uav_pos)
+                    
+                    # 如果距离小于安全距离，计算避障向量
+                    if distance < safety_distance:
+                        # 计算排斥向量（远离其他无人机）
+                        repulsion_vector = current_uav_pos - other_uav_pos
+                        # 归一化并根据距离调整强度
+                        if distance > 0:
+                            repulsion_vector = repulsion_vector / distance * (safety_distance - distance)
+                            collision_avoidance_vector += repulsion_vector
+                
+                # 如果存在碰撞风险，调整期望点
+                if np.linalg.norm(collision_avoidance_vector) > 0:
+                    # 归一化避障向量并设置调整强度
+                    collision_avoidance_vector = collision_avoidance_vector / np.linalg.norm(collision_avoidance_vector) * uav.Rmin
+                    # 调整期望点
+                    desire_point = desire_point + collision_avoidance_vector
+                    logger.debug(f"UAV {uav.id} 避障调整: {collision_avoidance_vector}", extra={'uav_id': uav.id})
+                
                 'control to seek a waypoint'
                 angle_between_two_points = angle_between((x_n, y_n), desire_point)
                 relative_angle = angle_between_two_points - theta_n
@@ -278,7 +378,7 @@ class DynamicSEADMissionSimulator(object):
             if uav_failure:
                 'UAV failure'
                 if time.time() - start_time >= uav_failure:
-                    print(f'UAV {uav.id} failure --- {np.round(time.time() - start_time, 3)}')
+                    logger.error(f'UAV {uav.id} failure --- {np.round(time.time() - start_time, 3)}', extra={'uav_id': uav.id})
                     u2g.put([223, uav.id, x_n, y_n])
                     u2g.put([44, uav.id])
                     break
@@ -332,15 +432,15 @@ class DynamicSEADMissionSimulator(object):
         rotation_translation = lambda angle, pos, bias_x, bias_y: np.array(
             [np.add(pos[0] * np.cos(angle) + pos[1] * np.sin(angle), bias_x),
              np.add(-pos[0] * np.sin(angle) + pos[1] * np.cos(angle), bias_y)])
-        mngr = plt.get_current_fig_manager()
-        mngr.window.geometry("+1000+300")
+        #mngr = plt.get_current_fig_manager()
+        #mngr.window.geometry("+1000+300")
 
         ' Start the programs of each UAV '
         for a in range(uav_num):
             main_process[a].start()
             task_allocation_proccess[a].start()
         start_time = time.time()
-        print("Mission start !!")
+        logger.info("Mission start !!")
 
         ' Receive data from all agents '
         while state != completed:
@@ -348,8 +448,7 @@ class DynamicSEADMissionSimulator(object):
             if surveillance[0] == 222:  # Unknown target found
                 found_target.append([surveillance[2], surveillance[3]])
                 new_target_index.append(len(position[position.index(max(position, key=len))]))
-                print(
-                    f"target {[surveillance[2], surveillance[3]]} found by UAV{surveillance[1]}: {np.round(time.time() - start_time, 3)} sec")
+                logger.info(f"target {[surveillance[2], surveillance[3]]} found by UAV{surveillance[1]}: {np.round(time.time() - start_time, 3)} sec", extra={'uav_id': surveillance[1]})
             elif surveillance[0] == 223:  # UAV failure
                 failures[self.uavs[0].index(surveillance[1])] = len(position[position.index(max(position, key=len))])
                 failure_uav_list.append([surveillance[2], surveillance[3]])
@@ -381,8 +480,13 @@ class DynamicSEADMissionSimulator(object):
                             yaw_angle = -yaw[u]
                             uav_fuselage = rotation_translation(yaw_angle, fuselage, x[u][-1], y[u][-1])
                             uav_wing = rotation_translation(yaw_angle, wing, x[u][-1], y[u][-1])
-                            plt.plot(uav_fuselage[0], uav_fuselage[1], 'k-', linewidth=1)
-                            plt.fill_between(uav_wing[0], uav_wing[1], facecolor="black")
+                            #plt.plot(uav_fuselage[0], uav_fuselage[1], 'k-', linewidth=1)
+                            #plt.fill_between(uav_wing[0], uav_wing[1], facecolor="black")
+                        
+                        # Draw safety range (5 meters radius)
+                        safety_circle = Circle((x[u][-1], y[u][-1]), 5.0, fill=False, 
+                                                color=color_style[u], linestyle='--', alpha=0.5)
+                        plt.gca().add_patch(safety_circle)
                     for t in range(target_num):
                         plt.text(targets_sites[t][0] + 100, targets_sites[t][1] + 100, f'Target {t + 1}', font1)
                     for i, t in enumerate(found_target):
@@ -392,19 +496,52 @@ class DynamicSEADMissionSimulator(object):
                         plt.plot(fail[0], fail[1], 'kx', markersize=12)
                     plt.pause(1e-5)
         mission_time = np.round(time.time() - start_time, 3)
-        print(f"mission complete!!! ")
+        logger.info("mission complete!!!")
+        
+        ' Signal all processes to terminate '
+        logger.info("正在通知所有子进程退出...")
+        # 等待一小段时间，让主进程有时间发送退出信号
+        time.sleep(0.5)
+        
+        # 确保所有任务分配进程都收到退出信号
+        for a in range(uav_num):
+            try:
+                # 如果队列未满且主进程可能还没有发送信号，则发送
+                if not main2task_allocation[a].full():
+                    # 清空队列中可能残留的消息，然后发送退出信号
+                    while not main2task_allocation[a].empty():
+                        try:
+                            main2task_allocation[a].get_nowait()
+                        except error:
+                            break
+                    main2task_allocation[a].put([44])
+            except Exception as e:
+                logger.error(f"向任务分配进程 {a} 发送退出信号时出错: {e}")
+        
+        # 等待所有主进程结束（最多等待5秒）
+        for i, proc in enumerate(main_process):
+            if proc.is_alive():
+                proc.join(timeout=5.0)
+                if proc.is_alive():
+                    logger.warning(f"警告: 主进程 {i} 仍在运行，等待超时")
+        
+        # 等待所有任务分配进程结束（最多等待5秒）
+        for i, proc in enumerate(task_allocation_proccess):
+            if proc.is_alive():
+                proc.join(timeout=5.0)
+                if proc.is_alive():
+                    logger.warning(f"警告: 任务分配进程 {i} 仍在运行，等待超时")
+        
+        logger.info("所有子进程已收到退出信号")
         input("Press Enter to display the results")
 
         ' Numerical results '
-        print(" <<<<<<<<<< <<<<<<<<<<< Numerical results >>>>>>>>>>> >>>>>>>>>> ")
+        logger.info(" <<<<<<<<<< <<<<<<<<<<< Numerical results >>>>>>>>>>> >>>>>>>>>> ")
         for u, uav in enumerate(position):
             for p in range(1, len(uav) - 1):
                 distance[u] += np.linalg.norm(np.subtract(uav[p][:2], uav[p - 1][:2]))
         objectives = mission_time + np.sum(distance) / np.sum(self.uavs[2])
-        print(f"mission time: {mission_time} \n"
-              f"total distance: {np.sum(distance)} \n"
-              f"objectives: {objectives}"
-              f"distance: {distance}")
+        logger.info(f"mission time: {mission_time} \ntotal distance: {np.sum(distance)} \nobjectives: {objectives}\ndistance: {distance}")
 
         ' Animation '
         position_total = max(position, key=len)
@@ -427,6 +564,11 @@ class DynamicSEADMissionSimulator(object):
                     uav_wing = rotation_translation(yaw_angle, wing, x[u][tt], y[u][tt])
                     plt.plot(uav_fuselage[0], uav_fuselage[1], 'k-', linewidth=1)
                     plt.fill_between(uav_wing[0], uav_wing[1], facecolor="black")
+                        
+                    # Draw safety range
+                    safety_circle = Circle((x[u][tt], y[u][tt]), self.uavs[3][u]/10, fill=False, 
+                                        color=color_style[u], linestyle='--', alpha=0.5)
+                    plt.gca().add_patch(safety_circle)
                 else:
                     plt.plot(x[u], y[u], '--', linewidth=1, color=color_style[u])
                     plt.text(x[u][-1] + 100, y[u][-1] - 120, f'UAV {self.uavs[0][u]}', fontsize='8')
@@ -478,7 +620,7 @@ class DynamicSEADMissionSimulator(object):
         plt.xlabel('East, m', font0)
         plt.ylabel('North, m', font0)
         plt.grid()
-        plt.show()
+        plt.show(block = True)
 
         'Time flow plot '
         fig, ax = plt.subplots(3, 2)
@@ -527,6 +669,43 @@ class DynamicSEADMissionSimulator(object):
         fig.tight_layout()
         plt.subplots_adjust(wspace=.3, hspace=.3)
         plt.show()
+
+        ' Force close all remaining subprocesses '
+        logger.info("正在检查并关闭所有剩余子进程...")
+        remaining_processes = []
+        
+        # 检查并强制关闭所有主进程
+        for i, proc in enumerate(main_process):
+            if proc.is_alive():
+                remaining_processes.append((i, proc, "主进程"))
+                proc.join(timeout=2.0)
+                if proc.is_alive():
+                    logger.warning(f"强制终止主进程 {i}")
+                    proc.terminate()
+                    proc.join(timeout=1.0)
+                    if proc.is_alive():
+                        logger.warning(f"强制杀死主进程 {i}")
+                        proc.kill()
+                        proc.join(timeout=0.5)
+        
+        # 检查并强制关闭所有任务分配进程
+        for i, proc in enumerate(task_allocation_proccess):
+            if proc.is_alive():
+                remaining_processes.append((i, proc, "任务分配进程"))
+                proc.join(timeout=2.0)
+                if proc.is_alive():
+                    logger.warning(f"强制终止任务分配进程 {i}")
+                    proc.terminate()
+                    proc.join(timeout=1.0)
+                    if proc.is_alive():
+                        logger.warning(f"强制杀死任务分配进程 {i}")
+                        proc.kill()
+                        proc.join(timeout=0.5)
+        
+        if remaining_processes:
+            logger.warning(f"已强制关闭 {len(remaining_processes)} 个仍在运行的进程")
+        else:
+            logger.info("所有子进程已正常关闭")
 
 
 if __name__ == '__main__':
